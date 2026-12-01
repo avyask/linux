@@ -116,6 +116,39 @@ run
         Default: 0 (must be changed to 1 to activate KSM, except if
         CONFIG_SYSFS is disabled)
 
+fake_dedup
+        Experimental fake deduplication for KSM-eligible anonymous pages.
+        Set to 1 to promote unchanged, unmatched candidates directly into
+        the stable tree as write-protected KSM pages, without requiring a
+        second mapping. Set to 0 to use the ordinary unstable-tree path.
+        Existing stable-tree matches still undergo real deduplication;
+        the use_zero_pages policy is unchanged.
+
+        Eligibility uses the existing comparison with the previous sampled
+        checksum. It is not a count of writes: writes between scans can be
+        missed. Page locking, pinning and allocation failures can delay or
+        prevent promotion. Only registered mergeable areas are
+        scanned; this does not protect all anonymous memory in the system.
+
+        Promotion normally retains the physical frame. The first write to
+        the protected KSM mapping takes the copy-on-write path, including
+        when there is only one mapping. Later writes to the resulting
+        private page need not copy until KSM protects it again. A new frame
+        can have the same cache color as the old one. Restoring unique-page
+        contents does not restore an old frame that has no remaining anchor.
+
+        Singleton protection saves no physical memory and adds stable-node
+        metadata and write-fault overhead. pages_shared includes singleton
+        KSM pages; pages_sharing counts additional mappings, so singleton
+        promotion alone does not increase it. These counters do not establish
+        a security guarantee.
+
+        Default: 0. Changing this option is serialized with scanner batches.
+        It does not start or stop ksmd. Disabling it does not unprotect or
+        unmerge existing KSM pages. The run control retains its usual meaning:
+        0 stops scanning while retaining pages; 1 enables scanning; 2 unmerges
+        all KSM pages, including singletons, and stops scanning.
+
 use_zero_pages
         specifies whether empty pages (i.e. allocated pages that only
         contain zeroes) should be treated specially.  When set to 1,

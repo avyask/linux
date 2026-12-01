@@ -292,6 +292,8 @@ static int ksm_nr_node_ids = 1;
 #define KSM_RUN_UNMERGE	2
 #define KSM_RUN_OFFLINE	4
 static unsigned long ksm_run = KSM_RUN_STOP;
+/* Opt-in singleton promotion; serialized by ksm_thread_mutex. */
+static bool ksm_fake_dedup;
 static void wait_while_offlining(void);
 
 static DECLARE_WAIT_QUEUE_HEAD(ksm_thread_wait);
@@ -2025,10 +2027,35 @@ static void stable_tree_append(struct rmap_item *rmap_item,
 }
 
 /*
+ * Protect an unchanged candidate even without a matching page.  Reuse the
+ * first half of ordinary two-page merging to establish PageKsm and retain
+ * the anon_vma reference needed by the stable-tree reverse mapping.
+ */
+static void try_to_promote_ksm_page(struct rmap_item *rmap_item,
+				  struct page *page)
+{
+	struct stable_node *stable_node;
+
+	if (try_to_merge_with_ksm_page(rmap_item, page, NULL))
+		return;
+
+	lock_page(page);
+	stable_node = stable_tree_insert(page);
+	if (stable_node)
+		stable_tree_append(rmap_item, stable_node, false);
+	unlock_page(page);
+
+	/* Undo the conversion and drop the anon_vma reference on failure. */
+	if (!stable_node)
+		break_cow(rmap_item);
+}
+
+/*
  * cmp_and_merge_page - first see if page can be merged into the stable tree;
  * if not, compare checksum to previous and if it's the same, see if page can
  * be inserted into the unstable tree, or merged with a page already there and
- * both transferred to the stable tree.
+ * both transferred to the stable tree.  With fake deduplication enabled,
+ * promote an unchanged unmatched candidate directly to the stable tree.
  *
  * @page: the page that we are searching identical page to.
  * @rmap_item: the reverse mapping into the virtual address of this page
@@ -2131,6 +2158,17 @@ static void cmp_and_merge_page(struct page *page, struct rmap_item *rmap_item)
 		if (!err)
 			return;
 	}
+	/*
+	 * The checksum gate above is our sampled "rarely written" test.
+	 * Do not merely write-protect an ordinary anonymous page: a write
+	 * fault could reuse it.  A singleton PageKsm takes the CoW path.
+	 * Existing stable matches and the zero-page policy remain unchanged.
+	 */
+	if (ksm_fake_dedup) {
+		try_to_promote_ksm_page(rmap_item, page);
+		return;
+	}
+
 	tree_rmap_item =
 		unstable_tree_search_insert(rmap_item, page, &tree_page);
 	if (tree_rmap_item) {
@@ -2925,6 +2963,32 @@ static ssize_t run_store(struct kobject *kobj, struct kobj_attribute *attr,
 }
 KSM_ATTR(run);
 
+static ssize_t fake_dedup_show(struct kobject *kobj,
+			      struct kobj_attribute *attr, char *buf)
+{
+	return sprintf(buf, "%u\n", READ_ONCE(ksm_fake_dedup));
+}
+
+static ssize_t fake_dedup_store(struct kobject *kobj,
+			       struct kobj_attribute *attr,
+			       const char *buf, size_t count)
+{
+	unsigned int enabled;
+	int err;
+
+	err = kstrtouint(buf, 10, &enabled);
+	if (err || enabled > 1)
+		return -EINVAL;
+
+	mutex_lock(&ksm_thread_mutex);
+	wait_while_offlining();
+	WRITE_ONCE(ksm_fake_dedup, !!enabled);
+	mutex_unlock(&ksm_thread_mutex);
+
+	return count;
+}
+KSM_ATTR(fake_dedup);
+
 #ifdef CONFIG_NUMA
 static ssize_t merge_across_nodes_show(struct kobject *kobj,
 				struct kobj_attribute *attr, char *buf)
@@ -3135,6 +3199,7 @@ static struct attribute *ksm_attrs[] = {
 	&sleep_millisecs_attr.attr,
 	&pages_to_scan_attr.attr,
 	&run_attr.attr,
+	&fake_dedup_attr.attr,
 	&pages_shared_attr.attr,
 	&pages_sharing_attr.attr,
 	&pages_unshared_attr.attr,
