@@ -577,6 +577,10 @@ static int __folio_migrate_mapping(struct address_space *mapping,
 	int dirty;
 	long nr = folio_nr_pages(folio);
 
+	/* Also covers device migration, which bypasses migrate_folio_unmap(). */
+	if (ksm_relocation_enabled() && folio_test_ksm(folio))
+		return -EBUSY;
+
 	if (!mapping) {
 		/* Take off deferred split queue while frozen and memcg set */
 		if (folio_test_large(folio) &&
@@ -1250,6 +1254,11 @@ static int migrate_folio_unmap(new_folio_t get_new_folio,
 		folio_lock(src);
 	}
 	locked = true;
+	/* Exact-placement KSM pages must not be displaced, including by ACR. */
+	if (ksm_relocation_enabled() && folio_test_ksm(src)) {
+		rc = -EBUSY;
+		goto out;
+	}
 	if (folio_test_mlocked(src))
 		old_page_state |= PAGE_WAS_MLOCKED;
 

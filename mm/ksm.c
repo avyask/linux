@@ -40,6 +40,13 @@
 #include <linux/oom.h>
 #include <linux/numa.h>
 #include <linux/pagewalk.h>
+#include <linux/ioport.h>
+#include <linux/memory_hotplug.h>
+#include <linux/moduleparam.h>
+#include <linux/random.h>
+#include <linux/siphash.h>
+#include <linux/math64.h>
+#include <linux/ktime.h>
 
 #include <asm/tlbflush.h>
 #include "internal.h"
@@ -482,6 +489,129 @@ static int ksm_nr_node_ids = 1;
 static unsigned long ksm_run = KSM_RUN_STOP;
 /* Opt-in singleton promotion; serialized by ksm_thread_mutex. */
 static bool ksm_fake_dedup;
+/* Boot-only experiment: the domain and policy never change at runtime. */
+static bool ksm_relocate __read_mostly;
+static int ksm_relocate_nid __read_mostly;
+module_param_named(relocate, ksm_relocate, bool, 0444);
+module_param_named(relocate_nid, ksm_relocate_nid, int, 0444);
+MODULE_PARM_DESC(relocate, "Enable experimental exact-PFN KSM relocation");
+MODULE_PARM_DESC(relocate_nid, "NUMA node for the fixed relocation domain");
+
+bool ksm_relocation_enabled(void)
+{
+	return ksm_relocate;
+}
+
+struct ksm_reloc_range {
+	struct list_head list;
+	unsigned long start, end, base;
+};
+
+static LIST_HEAD(ksm_reloc_ranges);
+static unsigned long ksm_reloc_frames;
+static siphash_key_t ksm_reloc_key;
+static bool ksm_reloc_key_ready;
+
+/* Written only by ksmd under ksm_thread_mutex; read under the same mutex. */
+static struct {
+	u64 attempts, success, already_placed, merged;
+	u64 alloc_busy, alloc_nomem, alloc_other, collision;
+	u64 changed, charge_failed, mapping_failed, unsupported;
+	u64 alloc_ns, alloc_max_ns;
+} ksm_reloc_stats;
+
+static void ksm_reloc_free_ranges(void)
+{
+	struct ksm_reloc_range *r, *next;
+
+	list_for_each_entry_safe(r, next, &ksm_reloc_ranges, list) {
+		list_del(&r->list);
+		kfree(r);
+	}
+	ksm_reloc_frames = 0;
+}
+
+static int ksm_reloc_add_range(unsigned long start, unsigned long end)
+{
+	struct ksm_reloc_range *r;
+
+	if (start == end)
+		return 0;
+	r = kmalloc_obj(*r);
+	if (!r)
+		return -ENOMEM;
+	r->start = start;
+	r->end = end;
+	r->base = ksm_reloc_frames;
+	ksm_reloc_frames += end - start;
+	list_add_tail(&r->list, &ksm_reloc_ranges);
+	return 0;
+}
+
+static int __init ksm_reloc_ram(unsigned long start, unsigned long nr,
+				void *unused)
+{
+	unsigned long pfn, first = start;
+	int err;
+
+	for (pfn = start; pfn < start + nr; pfn++) {
+		struct page *page = pfn_to_online_page(pfn);
+		bool eligible = page && page_to_nid(page) == ksm_relocate_nid;
+
+		if (eligible)
+			eligible = (zone_idx(page_zone(page)) == ZONE_NORMAL ||
+				    zone_idx(page_zone(page)) == ZONE_MOVABLE) &&
+				   !PageReserved(page) && !PageOffline(page) &&
+				   !PageHWPoison(page) && !is_migrate_cma_page(page);
+		if (!eligible) {
+			err = ksm_reloc_add_range(first, pfn);
+			if (err)
+				return err;
+			first = pfn + 1;
+		}
+		cond_resched();
+	}
+	return ksm_reloc_add_range(first, pfn);
+}
+
+static int __init ksm_reloc_init(void)
+{
+	int err;
+
+	if (!ksm_relocate)
+		return 0;
+	if (!IS_ENABLED(CONFIG_X86_64) || !IS_ENABLED(CONFIG_CONTIG_ALLOC) ||
+	    PAGE_SHIFT != 12 || ksm_relocate_nid < 0 ||
+	    ksm_relocate_nid >= MAX_NUMNODES || !node_online(ksm_relocate_nid))
+		return -EINVAL;
+	err = walk_system_ram_range(0, max_pfn, NULL, ksm_reloc_ram);
+	if (err || !ksm_reloc_frames) {
+		ksm_reloc_free_ranges();
+		return err ? err : -ENODEV;
+	}
+	ksm_fake_dedup = true;
+	pr_info("ksm: relocation domain node %d, %lu frames\n",
+		ksm_relocate_nid, ksm_reloc_frames);
+	return 0;
+}
+
+static unsigned long ksm_reloc_target(struct page *page)
+{
+	struct ksm_reloc_range *r;
+	void *addr = kmap_local_page(page);
+	u64 h = siphash(addr, PAGE_SIZE, &ksm_reloc_key);
+	unsigned long index;
+
+	kunmap_local(addr);
+	index = mul_u64_u64_shr(h, ksm_reloc_frames, 64);
+	list_for_each_entry(r, &ksm_reloc_ranges, list)
+		if (index >= r->base && index - r->base < r->end - r->start)
+			return r->start + index - r->base;
+	/* Fail closed if the immutable-domain invariant is ever violated. */
+	WARN_ON_ONCE(1);
+	return ULONG_MAX;
+}
+
 static void wait_while_offlining(void);
 
 static DECLARE_WAIT_QUEUE_HEAD(ksm_thread_wait);
@@ -1510,6 +1640,9 @@ static int try_to_merge_one_page(struct vm_area_struct *vma,
 	 */
 	if (write_protect_page(vma, folio, &orig_pte) == 0) {
 		if (!kpage) {
+			if (ksm_relocate && (folio_test_swapcache(folio) ||
+			    ksm_reloc_target(page) != page_to_pfn(page)))
+				goto out_unlock;
 			/*
 			 * While we hold folio lock, upgrade folio from
 			 * anon to a NULL stable_node with the KSM flag set:
@@ -2266,6 +2399,137 @@ static void try_to_promote_ksm_page(struct ksm_rmap_item *rmap_item,
 }
 
 /*
+ * Relocate by replacing one protected mapping, using the same PTE/rmap/MMU
+ * notifier protocol as normal KSM.  No source migration or extra source
+ * reference is needed.  ksmd owns the caller's reference throughout.
+ */
+static void ksm_relocate_page(struct ksm_rmap_item *rmap_item, struct page *page)
+{
+	struct mm_struct *mm = rmap_item->mm;
+	struct folio *src = page_folio(page), *dst;
+	struct ksm_stable_node *node;
+	struct vm_area_struct *vma;
+	unsigned long target = ksm_reloc_target(page);
+	unsigned long old_pfn = page_to_pfn(page);
+	pte_t orig_pte;
+	u64 start, elapsed;
+	int err = -EAGAIN;
+
+	ksm_reloc_stats.attempts++;
+	if (target == ULONG_MAX) {
+		ksm_reloc_stats.mapping_failed++;
+		err = -ERANGE;
+		goto trace;
+	}
+	if (target == old_pfn) {
+		try_to_promote_ksm_page(rmap_item, page);
+		if (folio_stable_node(src)) {
+			ksm_reloc_stats.already_placed++;
+			err = 1;
+		} else {
+			ksm_reloc_stats.mapping_failed++;
+		}
+		goto trace;
+	}
+
+	/*
+	 * This check is advisory.  A racing KSM page is also protected by the
+	 * locked migration and swap guards; allocation cannot displace it.
+	 * No page pointer is retained across allocation.
+	 */
+	if (folio_test_ksm(page_folio(pfn_to_page(target)))) {
+		ksm_reloc_stats.collision++;
+		err = -EEXIST;
+		goto trace;
+	}
+
+	/* Never hold a source folio or mmap lock across contiguous allocation. */
+	start = ktime_get_ns();
+#ifdef CONFIG_CONTIG_ALLOC
+	err = alloc_contig_range(target, target + 1, ACR_FLAGS_NONE,
+				 GFP_KERNEL | __GFP_NOWARN);
+#else
+	err = -EOPNOTSUPP;
+#endif
+	elapsed = ktime_get_ns() - start;
+	ksm_reloc_stats.alloc_ns += elapsed;
+	ksm_reloc_stats.alloc_max_ns = max(ksm_reloc_stats.alloc_max_ns, elapsed);
+	if (err) {
+		if (err == -EBUSY)
+			ksm_reloc_stats.alloc_busy++;
+		else if (err == -ENOMEM)
+			ksm_reloc_stats.alloc_nomem++;
+		else
+			ksm_reloc_stats.alloc_other++;
+		goto trace;
+	}
+
+	dst = page_folio(pfn_to_page(target));
+	err = mem_cgroup_charge(dst, mm, GFP_KERNEL);
+	if (err) {
+		ksm_reloc_stats.charge_failed++;
+		goto put_dst;
+	}
+	mmap_read_lock(mm);
+	vma = find_mergeable_vma(mm, rmap_item->address);
+	if (!vma || !folio_trylock(src)) {
+		err = -EAGAIN;
+		goto unlock_mm;
+	}
+	/* Revalidate after allocation, which can sleep and move other pages. */
+	if (!folio_test_anon(src) || folio_test_ksm(src) ||
+	    folio_test_large(src) || write_protect_page(vma, src, &orig_pte)) {
+		err = -EAGAIN;
+		goto unlock_src;
+	}
+	if (ksm_reloc_target(page) != target) {
+		ksm_reloc_stats.changed++;
+		err = -ESTALE;
+		goto unlock_src;
+	}
+
+	folio_lock(dst);
+	copy_user_highpage(&dst->page, page, rmap_item->address & PAGE_MASK, vma);
+	__folio_mark_uptodate(dst);
+	folio_set_swapbacked(dst);
+	folio_set_stable_node(dst, NULL);
+	folio_mark_dirty(dst);
+
+	/* Allocate the stable node before publishing a new mapping. */
+	node = stable_tree_insert(dst);
+	if (!node) {
+		err = -ENOMEM;
+		goto unlock_dst;
+	}
+	err = replace_page(vma, page, &dst->page, orig_pte);
+	if (err) {
+		folio_set_stable_node(dst, NULL);
+		remove_node_from_stable_tree(node);
+		goto unlock_dst;
+	}
+	remove_rmap_item_from_tree(rmap_item);
+	rmap_item->anon_vma = vma->anon_vma;
+	get_anon_vma(vma->anon_vma);
+	stable_tree_append(rmap_item, node, false);
+	folio_add_lru_vma(dst, vma);
+	ksm_reloc_stats.success++;
+
+unlock_dst:
+	folio_unlock(dst);
+unlock_src:
+	folio_unlock(src);
+unlock_mm:
+	mmap_read_unlock(mm);
+	if (err && err != -ESTALE)
+		ksm_reloc_stats.mapping_failed++;
+put_dst:
+	folio_put(dst);
+trace:
+	trace_ksm_relocate(mm, rmap_item->address & PAGE_MASK,
+			   old_pfn, target, err);
+}
+
+/*
  * cmp_and_merge_page - first see if page can be merged into the stable tree;
  * if not, compare checksum to previous and if it's the same, see if page can
  * be inserted into the unstable tree, or merged with a page already there and
@@ -2285,6 +2549,12 @@ static void cmp_and_merge_page(struct page *page, struct ksm_rmap_item *rmap_ite
 	unsigned int checksum;
 	int err;
 	bool max_page_sharing_bypass = false;
+
+	if (ksm_relocate && (folio_test_large(folio) ||
+			     page_to_nid(page) != ksm_relocate_nid)) {
+		ksm_reloc_stats.unsupported++;
+		return;
+	}
 
 	stable_node = folio_stable_node(folio);
 	if (stable_node) {
@@ -2319,7 +2589,7 @@ static void cmp_and_merge_page(struct page *page, struct ksm_rmap_item *rmap_ite
 			return;
 		}
 
-		if (!try_to_merge_with_zero_page(rmap_item, page))
+		if (!ksm_relocate && !try_to_merge_with_zero_page(rmap_item, page))
 			return;
 	}
 
@@ -2345,6 +2615,12 @@ static void cmp_and_merge_page(struct page *page, struct ksm_rmap_item *rmap_ite
 			folio_lock(kfolio);
 			stable_tree_append(rmap_item, folio_stable_node(kfolio),
 					   max_page_sharing_bypass);
+			if (ksm_relocate) {
+				ksm_reloc_stats.merged++;
+				trace_ksm_relocate(rmap_item->mm,
+						rmap_item->address & PAGE_MASK,
+						page_to_pfn(page), folio_pfn(kfolio), 2);
+			}
 			folio_unlock(kfolio);
 		}
 		folio_put(kfolio);
@@ -2357,6 +2633,11 @@ static void cmp_and_merge_page(struct page *page, struct ksm_rmap_item *rmap_ite
 	 * fault could reuse it.  A singleton PageKsm takes the CoW path.
 	 * Existing stable matches and the zero-page policy remain unchanged.
 	 */
+	if (ksm_relocate) {
+		ksm_relocate_page(rmap_item, page);
+		return;
+	}
+
 	if (ksm_fake_dedup) {
 		try_to_promote_ksm_page(rmap_item, page);
 		return;
@@ -2485,7 +2766,7 @@ static bool should_skip_rmap_item(struct folio *folio,
 {
 	rmap_age_t age;
 
-	if (!ksm_smart_scan)
+	if (ksm_relocate || !ksm_smart_scan)
 		return false;
 
 	/*
@@ -2822,6 +3103,12 @@ static void ksm_do_scan(unsigned int scan_npages)
 {
 	struct ksm_rmap_item *rmap_item;
 	struct page *page;
+
+	if (ksm_relocate && !ksm_reloc_key_ready) {
+		if (get_random_bytes_wait(&ksm_reloc_key, sizeof(ksm_reloc_key)))
+			return;
+		ksm_reloc_key_ready = true;
+	}
 
 	while (scan_npages-- && likely(!freezing(current))) {
 		cond_resched();
@@ -3418,6 +3705,8 @@ static int ksm_memory_callback(struct notifier_block *self,
 
 	switch (action) {
 	case MEM_GOING_OFFLINE:
+		if (ksm_relocate)
+			return notifier_from_errno(-EBUSY);
 		/*
 		 * Prevent ksm_do_scan(), unmerge_and_remove_all_rmap_items()
 		 * and remove_all_stable_nodes() while memory is going offline:
@@ -3612,6 +3901,10 @@ static ssize_t fake_dedup_store(struct kobject *kobj,
 
 	mutex_lock(&ksm_thread_mutex);
 	wait_while_offlining();
+	if (ksm_relocate && !enabled) {
+		mutex_unlock(&ksm_thread_mutex);
+		return -EBUSY;
+	}
 	WRITE_ONCE(ksm_fake_dedup, !!enabled);
 	mutex_unlock(&ksm_thread_mutex);
 
@@ -3692,6 +3985,8 @@ static ssize_t use_zero_pages_store(struct kobject *kobj,
 	if (err)
 		return -EINVAL;
 
+	if (ksm_relocate && value)
+		return -EBUSY;
 	ksm_use_zero_pages = value;
 
 	return count;
@@ -4003,7 +4298,35 @@ static ssize_t advisor_target_scan_time_store(struct kobject *kobj,
 }
 KSM_ATTR(advisor_target_scan_time);
 
+static ssize_t relocation_stats_show(struct kobject *kobj,
+				     struct kobj_attribute *attr, char *buf)
+{
+	ssize_t n;
+
+	mutex_lock(&ksm_thread_mutex);
+	n = sysfs_emit(buf,
+		"enabled %u\nnode %d\nframes %lu\nkey_ready %u\n"
+		"attempts %llu\nsuccess %llu\nalready_placed %llu\nmerged %llu\n"
+		"alloc_busy %llu\nalloc_nomem %llu\nalloc_other %llu\n"
+		"collision %llu\nchanged %llu\ncharge_failed %llu\n"
+		"mapping_failed %llu\nunsupported %llu\n"
+		"alloc_ns %llu\nalloc_max_ns %llu\n",
+		ksm_relocate, ksm_relocate_nid, ksm_reloc_frames,
+		ksm_reloc_key_ready, ksm_reloc_stats.attempts,
+		ksm_reloc_stats.success, ksm_reloc_stats.already_placed,
+		ksm_reloc_stats.merged, ksm_reloc_stats.alloc_busy,
+		ksm_reloc_stats.alloc_nomem, ksm_reloc_stats.alloc_other,
+		ksm_reloc_stats.collision, ksm_reloc_stats.changed,
+		ksm_reloc_stats.charge_failed, ksm_reloc_stats.mapping_failed,
+		ksm_reloc_stats.unsupported, ksm_reloc_stats.alloc_ns,
+		ksm_reloc_stats.alloc_max_ns);
+	mutex_unlock(&ksm_thread_mutex);
+	return n;
+}
+KSM_ATTR_RO(relocation_stats);
+
 static struct attribute *ksm_attrs[] = {
+	&relocation_stats_attr.attr,
 	&sleep_millisecs_attr.attr,
 	&pages_to_scan_attr.attr,
 	&run_attr.attr,
@@ -4050,6 +4373,12 @@ static int __init ksm_init(void)
 	/* Default to false for backwards compatibility */
 	ksm_use_zero_pages = false;
 
+	err = ksm_reloc_init();
+	if (err) {
+		pr_err("ksm: relocation initialization failed: %d\n", err);
+		return err;
+	}
+
 	err = ksm_slab_init();
 	if (err)
 		goto out;
@@ -4082,6 +4411,7 @@ static int __init ksm_init(void)
 out_free:
 	ksm_slab_free();
 out:
+	ksm_reloc_free_ranges();
 	return err;
 }
 subsys_initcall(ksm_init);

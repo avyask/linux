@@ -15,6 +15,7 @@
 #include <linux/sched.h>
 
 #ifdef CONFIG_KSM
+bool ksm_relocation_enabled(void);
 int ksm_madvise(struct vm_area_struct *vma, unsigned long start,
 		unsigned long end, int advice, vm_flags_t *vm_flags);
 vm_flags_t ksm_vma_flags(struct mm_struct *mm, const struct file *file,
@@ -102,6 +103,12 @@ long ksm_process_profit(struct mm_struct *);
 bool ksm_process_mergeable(struct mm_struct *mm);
 
 #else  /* !CONFIG_KSM */
+
+static inline bool ksm_relocation_enabled(void)
+{
+	return false;
+}
+
 
 static inline vm_flags_t ksm_vma_flags(struct mm_struct *mm,
 		const struct file *file, vm_flags_t vm_flags)

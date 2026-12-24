@@ -278,6 +278,30 @@ TRACE_EVENT(ksm_advisor,
 			__entry->cpu_percent)
 );
 
+/* result: 0 = replaced, 1 = already placed, 2 = merged, negative = errno. */
+TRACE_EVENT(ksm_relocate,
+	TP_PROTO(struct mm_struct *mm, unsigned long address,
+		 unsigned long old_pfn, unsigned long target_pfn, int result),
+	TP_ARGS(mm, address, old_pfn, target_pfn, result),
+	TP_STRUCT__entry(
+		__field(struct mm_struct *, mm)
+		__field(unsigned long, address)
+		__field(unsigned long, old_pfn)
+		__field(unsigned long, target_pfn)
+		__field(int, result)
+	),
+	TP_fast_assign(
+		__entry->mm = mm;
+		__entry->address = address;
+		__entry->old_pfn = old_pfn;
+		__entry->target_pfn = target_pfn;
+		__entry->result = result;
+	),
+	TP_printk("mm %p addr %lx old_pfn %lx target_pfn %lx result %d",
+		  __entry->mm, __entry->address, __entry->old_pfn,
+		  __entry->target_pfn, __entry->result)
+);
+
 #endif /* _TRACE_KSM_H */
 
 /* This part must be outside protection */

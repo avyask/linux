@@ -1498,6 +1498,10 @@ int folio_alloc_swap(struct folio *folio)
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
 	VM_BUG_ON_FOLIO(!folio_test_uptodate(folio), folio);
 
+	/* Swapping would lose the canonical physical destination. */
+	if (ksm_relocation_enabled() && folio_test_ksm(folio))
+		return -EBUSY;
+
 	if (order) {
 		/*
 		 * Reject large allocation when THP_SWAP is disabled,

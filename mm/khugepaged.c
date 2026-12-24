@@ -606,6 +606,13 @@ static enum scan_result __collapse_huge_page_isolate(struct vm_area_struct *vma,
 			goto out;
 		}
 
+		/* Collapse would copy a canonical KSM page to a different PFN. */
+		if (ksm_relocation_enabled() && folio_test_ksm(folio)) {
+			folio_unlock(folio);
+			result = SCAN_PAGE_COUNT;
+			goto out;
+		}
+
 		/*
 		 * Check if the page has any GUP (or other external) pins.
 		 *
